@@ -187,6 +187,47 @@ def _sql_literal(v):
     return "'" + str(v).replace("'", "''") + "'"
 
 
+# MEDIDOR DE CONSUMO (30/nov/2026): Cloudflare cobra por filas leídas/escritas
+# y su panel no es accesible desde acá. Cada proceso suma lo que gasta y lo
+# imprime al terminar (en los logs de cada corrida), con las consultas que más
+# leen. Así se ve qué parte del sistema se come el tope gratis.
+USO = {"leidas": 0, "escritas": 0, "consultas": 0, "por_sql": {}}
+
+
+def _anotar_uso(sql, bloques):
+    try:
+        partes = [p for p in (sql or "").split(";") if p.strip()] or [sql or ""]
+        for i, b in enumerate(bloques or []):
+            m = b.get("meta") or {}
+            r, w = int(m.get("rows_read") or 0), int(m.get("rows_written") or 0)
+            USO["leidas"] += r; USO["escritas"] += w; USO["consultas"] += 1
+            k = " ".join((partes[i] if i < len(partes) else partes[-1]).split())[:70]
+            a = USO["por_sql"].setdefault(k, [0, 0, 0])
+            a[0] += r; a[1] += w; a[2] += 1
+    except Exception:
+        pass
+
+
+def resumen_uso(top=6):
+    if not USO["consultas"]:
+        return ""
+    lineas = [f"📊 D1 en esta corrida: {USO['leidas']:,} filas leídas · "
+              f"{USO['escritas']:,} escritas · {USO['consultas']} consultas"]
+    for k, (r, w, n) in sorted(USO["por_sql"].items(), key=lambda kv: -(kv[1][0] + 50 * kv[1][1]))[:top]:
+        lineas.append(f"   {r:>7,} leídas {w:>5,} escritas ×{n:<4} {k}")
+    return "\n".join(lineas)
+
+
+def _imprimir_uso_al_salir():
+    t = resumen_uso()
+    if t:
+        print(t)
+
+
+import atexit as _atexit
+_atexit.register(_imprimir_uso_al_salir)
+
+
 def _pipeline_d1(stmts, timeout=12):
     """Misma firma que el pipeline de libsql, hablando con D1.
 
@@ -206,6 +247,7 @@ def _pipeline_d1(stmts, timeout=12):
             msg = str(out.get("errors"))[:300]
             _note_blocked(msg)
             raise RuntimeError(msg)
+        _anotar_uso(body.get("sql", ""), out.get("result", []))
         return out.get("result", [])
 
     def _conv(block):
