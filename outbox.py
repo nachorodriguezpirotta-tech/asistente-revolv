@@ -203,26 +203,32 @@ def marcar_avisado(evento):
 def estado_aviso_entrega(cliente, file_name, base, dias=14):
     """¿Qué pasó con el aviso de entrega de este video? La bandeja es la verdad.
     Devuelve 'enviado', 'abandonado' o None (no hay rastro).
-    Mira la identidad nueva (entrega|cliente|video|día|…) y, para los avisos
-    mandados antes del 27/nov con la clave vieja, el asunto del mail."""
+
+    OJO CONSUMO (30/nov/2026): la primera versión filtraba con instr(asunto) y
+    substr(evento) → Cloudflare recorría TODA la bandeja (~1.700 filas) por
+    cada video, 12 veces por scan, ~700 scans por día: ~14 millones de
+    lecturas diarias, casi el triple del tope gratis. Ahora busca por RANGO de
+    la clave primaria (evento), que usa el índice: lee solo las filas de ese
+    video (0-3). La búsqueda por asunto (avisos previos al 27/nov) se sacó: la
+    red de huérfanos mira 48 h y esos avisos ya quedaron fuera de la ventana.
+    """
     try:
         cli = (cliente or "").strip().lower()
         desde = int(time.time()) - dias * 86400
-        # OJO D1: un patrón de LIKE no puede pasar los 50 bytes (da 400 con
-        # nombres de video largos) → substr()/instr(), que no tienen límite.
-        p1, p2 = f"entrega|{cli}|{base}|", f"correccion|{cli}|{base}|"
-        filas = _ts().query(
-            "SELECT estado, intentos FROM outbox WHERE actualizado>=? AND ("
-            " substr(evento,1,?)=? OR substr(evento,1,?)=? OR instr(asunto,?)>0) "
-            "ORDER BY CASE estado WHEN 'enviado' THEN 0 ELSE 1 END LIMIT 1",
-            (desde, len(p1), p1, len(p2), p2, f"entregó {file_name} de {cliente}"))
-        if not filas:
-            return None
-        f = filas[0]
-        if f.get("estado") == "enviado":
-            return "enviado"
-        if f.get("estado") == "fallido" and int(f.get("intentos") or 0) >= MAX_INTENTOS:
-            return "abandonado"
-        return None
+        mejor = None
+        for pref in (f"entrega|{cli}|{base}|", f"correccion|{cli}|{base}|"):
+            # [pref, pref sin el último '|' + '}') = todo lo que empieza con pref
+            filas = _ts().query(
+                "SELECT estado, intentos, actualizado FROM outbox "
+                "WHERE evento >= ? AND evento < ? LIMIT 20",
+                (pref, pref[:-1] + "}"))
+            for f in filas:
+                if int(f.get("actualizado") or 0) < desde:
+                    continue
+                if f.get("estado") == "enviado":
+                    return "enviado"
+                if f.get("estado") == "fallido" and int(f.get("intentos") or 0) >= MAX_INTENTOS:
+                    mejor = "abandonado"
+        return mejor
     except Exception:
         return None
