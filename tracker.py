@@ -2038,42 +2038,99 @@ def reconcile_portal_pending(limit: int = 200) -> int:
             return 0
     except Exception:
         return 0
+    # AHORRO (30/nov/2026): la versión anterior hacía 3 consultas con
+    # subconsultas por fila que leían ~3.000 filas en CADA scan (≈690/día →
+    # ~2 millones de lecturas diarias, la mayor parte del tope gratis de
+    # Cloudflare). Ahora: traer los pocos 'por revisar' (índice por estado),
+    # sus reseñas (índice por archivo) y los proyectos de ESOS clientes, y
+    # decidir acá. ~200 filas leídas. Misma lógica, mismo orden A → B → C.
     total = 0
     try:
-        # A) archivo ya aprobado/resuelto
-        rows = _ts.query(
-            "SELECT p.id FROM projects p JOIN client_reviews cr "
-            "  ON cr.video_file_id = p.drive_file_id "
-            "WHERE p.status='pending_review' AND cr.status IN ('approved','resolved') "
-            f"LIMIT {int(limit)}")
+        pend = _ts.query(
+            "SELECT id, client_id, name, drive_file_id, created_at FROM projects "
+            "WHERE status='pending_review'")
+        if not pend:
+            return 0
+
+        def _lotes(xs, n=80):
+            for i in range(0, len(xs), n):
+                yield xs[i:i + n]
+
+        # A) el archivo ya fue aprobado/resuelto
+        fids = sorted({p["drive_file_id"] for p in pend if p.get("drive_file_id")})
+        aprobados = set()
+        for lote in _lotes(fids):
+            ph = ",".join("?" * len(lote))
+            for r in _ts.query(
+                    f"SELECT video_file_id FROM client_reviews WHERE video_file_id IN ({ph}) "
+                    "AND status IN ('approved','resolved')", lote):
+                aprobados.add(r["video_file_id"])
+        rows = [p for p in pend if p.get("drive_file_id") in aprobados][:int(limit)]
         if rows:
             _ts.execute_many([
                 ("UPDATE projects SET status='approved' WHERE id=? AND status='pending_review'",
                  (r["id"],)) for r in rows])
             total += len(rows)
+        cerrados = {r["id"] for r in rows}
+        quedan = [p for p in pend if p["id"] not in cerrados]
+
+        # B y C necesitan las otras versiones del mismo cliente+nombre
+        estado, todos = {}, []
+        clientes = sorted({p["client_id"] for p in quedan if p.get("client_id")})
+        for lote in _lotes(clientes):
+            ph = ",".join("?" * len(lote))
+            todos += _ts.query(
+                f"SELECT id, client_id, name, status, created_at FROM projects "
+                f"WHERE client_id IN ({ph})", lote)
+        for o in todos:
+            estado[o["id"]] = o["status"]
+        for r in rows:
+            estado[r["id"]] = "approved"
+
+        def _clave(x):
+            return (x.get("client_id"), (x.get("name") or "").strip().lower())
+
+        por_clave = {}
+        for o in todos:
+            por_clave.setdefault(_clave(o), []).append(o)
+
+        def _num(v):
+            try:
+                return int(v)
+            except Exception:
+                return 0
+
         # B) reemplazados por una versión posterior ya atendida
-        rows2 = _ts.query(
-            "SELECT p.id FROM projects p WHERE p.status='pending_review' AND EXISTS ("
-            "  SELECT 1 FROM projects p2 WHERE p2.client_id=p.client_id "
-            "    AND TRIM(LOWER(p2.name))=TRIM(LOWER(p.name)) AND p2.id<>p.id "
-            "    AND p2.status IN ('approved','feedback_sent','changes_requested')) "
-            f"LIMIT {int(limit)}")
+        rows2 = []
+        for p in quedan:
+            if len(rows2) >= int(limit):
+                break
+            if any(o["id"] != p["id"] and estado.get(o["id"]) in
+                   ("approved", "feedback_sent", "changes_requested")
+                   for o in por_clave.get(_clave(p), [])):
+                rows2.append(p)
         if rows2:
             _ts.execute_many([
                 ("UPDATE projects SET status='superseded' WHERE id=? AND status='pending_review'",
                  (r["id"],)) for r in rows2])
             total += len(rows2)
-        # C) Varias versiones del MISMO video (mismo cliente+nombre) todas en
-        #    'por revisar': solo la última es la vigente. Ej. "47. ChILo 83" con
-        #    5 archivos distintos = 5 re-subidas; las 4 viejas ya no esperan nada.
-        rows3 = _ts.query(
-            "SELECT p.id FROM projects p WHERE p.status='pending_review' AND EXISTS ("
-            "  SELECT 1 FROM projects p2 WHERE p2.client_id=p.client_id "
-            "    AND TRIM(LOWER(p2.name))=TRIM(LOWER(p.name)) AND p2.id<>p.id "
-            "    AND p2.status='pending_review' "
-            "    AND (p2.created_at > p.created_at OR "
-            "         (p2.created_at = p.created_at AND p2.id > p.id))) "
-            f"LIMIT {int(limit)}")
+            for r in rows2:
+                estado[r["id"]] = "superseded"
+
+        # C) varias versiones del MISMO video todas en 'por revisar': solo la
+        #    última es la vigente (ej. "47. ChILo 83" subido 5 veces).
+        rows3 = []
+        for p in quedan:
+            if len(rows3) >= int(limit) or estado.get(p["id"]) != "pending_review":
+                continue
+            pc = _num(p.get("created_at"))
+            for o in por_clave.get(_clave(p), []):
+                if o["id"] == p["id"] or estado.get(o["id"]) != "pending_review":
+                    continue
+                oc = _num(o.get("created_at"))
+                if oc > pc or (oc == pc and str(o["id"]) > str(p["id"])):
+                    rows3.append(p)
+                    break
         if rows3:
             _ts.execute_many([
                 ("UPDATE projects SET status='superseded' WHERE id=? AND status='pending_review'",
