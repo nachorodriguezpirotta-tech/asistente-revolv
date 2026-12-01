@@ -2750,17 +2750,31 @@ def delivered_against_task(conn, cliente: str, editor: Optional[str], since_iso:
         ).fetchall()
     except Exception:
         return 0
+    # CORRECCIONES NO SON ENTREGAS (30/nov/2026): si un video con el mismo nombre
+    # ya se había entregado en las 3 semanas previas a la carga manual, la
+    # re-subida posterior es una CORRECCIÓN (el propio scan la avisa como tal)
+    # y no descuenta pendientes. Casos: Elimar "Video 18" y Alberto "V3 -
+    # ElCapolavoro (31)" contaban como entregados y dejaban 1 pendiente de menos.
+    from datetime import datetime as _dt, timedelta as _td
+    try:
+        desde_prev = (_dt.fromisoformat(cutoff) - _td(days=21)).isoformat(timespec="seconds") if cutoff else ""
+    except Exception:
+        desde_prev = ""
+    previos = set()
     vistos = set()
     for r in rows:
         if _normalize_client_name(r["cliente"] or "") != tgt_cli:
             continue
         fecha = (r["first_seen_at"] or "")[:19]
-        if cutoff and fecha and fecha < cutoff:
-            continue
         nm = _normalize_client_name(r["name"] or "")
-        if nm:
-            vistos.add(nm)
-    return len(vistos)
+        if not nm:
+            continue
+        if cutoff and fecha and fecha < cutoff:
+            if desde_prev and fecha >= desde_prev:
+                previos.add(nm)
+            continue
+        vistos.add(nm)
+    return len(vistos - previos)
 
 
 def reconcile_locked_tasks(conn=None) -> int:
