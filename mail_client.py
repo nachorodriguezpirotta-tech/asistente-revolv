@@ -35,43 +35,89 @@ def _get_service():
     return _service_cache
 
 
+_SYNC = {"ts": 0.0, "ok": False}
+
+
 def _sync_mail_log_from_remote() -> bool:
-    """Hace 'git pull --rebase' en el directorio del repo para traer el último
-    mail_log de tracker.db pusheado por otros workers de GHA. Sirve como
-    sincronización antes de cada envío crítico para evitar duplicados.
+    """Trae al mail_log LOCAL las filas que otros procesos ya subieron a git
+    (para no repetir un mail que mandó otro worker), SIN TOCAR la copia de
+    trabajo.
 
-    Si no estamos en un repo git (ej. local de desarrollo), retorna False
-    silenciosamente.
+    BUG GRAVE (30/nov/2026): la versión anterior hacía `git stash` +
+    `git pull --rebase` (con 15 s de timeout) + `git stash pop`. El pull se
+    cortaba por timeout, el pop no volvía a aplicar y TODO lo que el scan había
+    escrito en tracker.db quedaba en el stash y se perdía — entre otras cosas
+    el marcador de Drive (page token). Desde el corte de D1 de las 17 h, cada
+    scan reprocesaba los mismos cambios (81 → 633), volvía a "cerrar" las
+    mismas tareas y volvía a perder el marcador: un bucle.
 
-    BUG FIX 20/may: el path estaba 1 nivel arriba (dirname(dirname(...)) en
-    vez de dirname(...)). mail_client.py vive en el ROOT del repo, no en
-    subdirectorio, así que el dirname() de su path YA es el repo root.
+    Ahora: `git fetch` (no toca nada local), se lee el tracker.db remoto en un
+    archivo temporal y se agregan al local las filas de mail_log que falten.
+    Como mucho una vez por minuto por proceso (la llaman por cada editado).
     """
     import subprocess
+    import sqlite3
+    import tempfile
+    import time as _time
+    if _time.time() - _SYNC["ts"] < 60:
+        return _SYNC["ok"]
+    _SYNC["ts"] = _time.time()
+    _SYNC["ok"] = False
+    tmp_path = None
     try:
         repo_root = os.path.dirname(os.path.abspath(__file__))
-        # Verificar que es repo git
-        check = subprocess.run(
-            ["git", "-C", repo_root, "rev-parse", "--git-dir"],
-            capture_output=True, timeout=5
-        )
+        check = subprocess.run(["git", "-C", repo_root, "rev-parse", "--git-dir"],
+                               capture_output=True, timeout=5)
         if check.returncode != 0:
             return False
-        # Stash cualquier cambio local (no debería haber, pero por las dudas)
-        subprocess.run(["git", "-C", repo_root, "stash", "--quiet"],
-                       capture_output=True, timeout=5)
-        # Pull rebase silencioso
-        pull = subprocess.run(
-            ["git", "-C", repo_root, "pull", "--rebase", "--quiet"],
-            capture_output=True, timeout=15
-        )
-        # Restore stash si había algo
-        subprocess.run(["git", "-C", repo_root, "stash", "pop", "--quiet"],
-                       capture_output=True, timeout=5)
-        return pull.returncode == 0
+        fetch = subprocess.run(["git", "-C", repo_root, "fetch", "--quiet", "--depth=1",
+                                "origin", "main"], capture_output=True, timeout=30)
+        if fetch.returncode != 0:
+            print(f"   ⚠️ no pude traer el registro de mails de git (fetch {fetch.returncode})")
+            return False
+        show = subprocess.run(["git", "-C", repo_root, "show", "FETCH_HEAD:tracker.db"],
+                              capture_output=True, timeout=30)
+        if show.returncode != 0 or len(show.stdout) < 1000:
+            return False
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".remoto.db")
+        tmp.write(show.stdout)
+        tmp.close()
+        tmp_path = tmp.name
+        from tracker import get_conn
+        conn = get_conn()
+        try:
+            loc = [r[1] for r in conn.execute("PRAGMA table_info(mail_log)").fetchall()]
+            rem = [r[1] for r in sqlite3.connect(tmp_path).execute("PRAGMA table_info(mail_log)").fetchall()]
+            cols = [c for c in loc if c in rem and c != "id"]
+            if not cols:
+                return False
+            lista = ", ".join(cols)
+            desde = (__import__("datetime").datetime.now()
+                     - __import__("datetime").timedelta(days=8)).isoformat(timespec="seconds")
+            conn.execute("ATTACH DATABASE ? AS remoto", (tmp_path,))
+            cur = conn.execute(
+                f"INSERT INTO main.mail_log ({lista}) SELECT {lista} FROM remoto.mail_log r "
+                f"WHERE r.sent_at >= ? AND NOT EXISTS (SELECT 1 FROM main.mail_log l "
+                f"WHERE l.sent_at = r.sent_at AND l.to_email = r.to_email "
+                f"AND COALESCE(l.subject,'') = COALESCE(r.subject,'') "
+                f"AND COALESCE(l.msg_id,'') = COALESCE(r.msg_id,''))", (desde,))
+            conn.commit()
+            conn.execute("DETACH DATABASE remoto")
+            if cur.rowcount and cur.rowcount > 0:
+                print(f"   🔄 registro de mails: {cur.rowcount} envío(s) de otros procesos traídos de git")
+        finally:
+            conn.close()
+        _SYNC["ok"] = True
+        return True
     except Exception as e:
-        print(f"   ⚠️ git pull falló: {e}")
+        print(f"   ⚠️ sync del registro de mails falló: {str(e)[:100]}")
         return False
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 def _dedupe_key(to: str, subject: str) -> str:
