@@ -23,6 +23,7 @@ import os
 import json
 import time
 import urllib.request
+import urllib.error
 
 HOT_TABLES = ("tasks", "client_blocks", "editor_progress", "cfg_delivery_priority",
               "cfg_client_editor", "cfg_clients", "cfg_editor_extra_emails",
@@ -135,7 +136,11 @@ def _note_blocked(msg: str) -> bool:
     Devuelve True si era un bloqueo."""
     global _BLOCKED_UNTIL
     m = (msg or "").lower()
-    if "blocked" in m or "forbidden" in m or "upgrade your plan" in m or "quota" in m:
+    # D1 (30/nov/2026): al agotar el tope diario del plan gratis responde 400
+    # con "exceeded ... limit". Se marca bloqueado para que el proceso deje de
+    # golpear la base y TODO use el respaldo (y no espere 15 s por mail).
+    tope_d1 = "exceed" in m and ("limit" in m or "quota" in m or "daily" in m)
+    if tope_d1 or "blocked" in m or "forbidden" in m or "upgrade your plan" in m or "quota" in m:
         import time as _t
         _BLOCKED_UNTIL = _t.time() + _BLOCK_COOLDOWN
         return True
@@ -218,7 +223,69 @@ def resumen_uso(top=6):
     return "\n".join(lineas)
 
 
+# MEDIDOR DIARIO (30/nov/2026): además de imprimirlo, cada proceso suma lo que
+# gastó en la fila del día (UTC, igual que el reinicio del cupo de Cloudflare).
+# Así el sistema sabe cuánto lleva gastado HOY y avisa antes del tope en vez de
+# enterarnos cuando ya se cayó todo. No cuenta el portal de clientes (Next.js).
+USO_FLUSH_SEG = 120
+_USO_TABLA = ("CREATE TABLE IF NOT EXISTS uso_d1 (dia TEXT PRIMARY KEY, "
+              "leidas INTEGER NOT NULL DEFAULT 0, escritas INTEGER NOT NULL DEFAULT 0, "
+              "consultas INTEGER NOT NULL DEFAULT 0, corridas INTEGER NOT NULL DEFAULT 0, "
+              "avisado INTEGER NOT NULL DEFAULT 0)")
+_USO_ENVIADO = {"leidas": 0, "escritas": 0, "consultas": 0, "ts": time.time(),
+                "activo": False, "tabla": False, "corrida": False}
+
+
+def flush_uso():
+    """Suma a uso_d1 lo gastado desde el último envío. Best-effort."""
+    if _USO_ENVIADO["activo"]:
+        return
+    dl = USO["leidas"] - _USO_ENVIADO["leidas"]
+    dw = USO["escritas"] - _USO_ENVIADO["escritas"]
+    dq = USO["consultas"] - _USO_ENVIADO["consultas"]
+    if dl <= 0 and dw <= 0 and dq <= 0:
+        _USO_ENVIADO["ts"] = time.time()
+        return
+    _USO_ENVIADO["activo"] = True
+    try:
+        dia = time.strftime("%Y-%m-%d", time.gmtime())
+        stmts = []
+        if not _USO_ENVIADO["tabla"]:
+            stmts.append((_USO_TABLA, None))
+        stmts.append((
+            "INSERT INTO uso_d1 (dia, leidas, escritas, consultas, corridas) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(dia) DO UPDATE SET leidas=leidas+excluded.leidas, "
+            "escritas=escritas+excluded.escritas, consultas=consultas+excluded.consultas, "
+            "corridas=corridas+excluded.corridas",
+            [dia, dl, dw, dq, 0 if _USO_ENVIADO["corrida"] else 1]))
+        _pipeline(stmts, timeout=8)
+        _USO_ENVIADO["leidas"] += dl
+        _USO_ENVIADO["escritas"] += dw
+        _USO_ENVIADO["consultas"] += dq
+        _USO_ENVIADO["tabla"] = True
+        _USO_ENVIADO["corrida"] = True
+    except Exception:
+        pass
+    finally:
+        _USO_ENVIADO["activo"] = False
+        _USO_ENVIADO["ts"] = time.time()
+
+
+def uso_hoy():
+    """Fila de hoy de uso_d1 (o {} si no hay / la base no responde)."""
+    try:
+        dia = time.strftime("%Y-%m-%d", time.gmtime())
+        filas = _rows_to_dicts(_pipeline([("SELECT * FROM uso_d1 WHERE dia=?", [dia])], timeout=8)[0])
+        return filas[0] if filas else {}
+    except Exception:
+        return {}
+
+
 def _imprimir_uso_al_salir():
+    try:
+        flush_uso()
+    except Exception:
+        pass
     t = resumen_uso()
     if t:
         print(t)
@@ -241,13 +308,27 @@ def _pipeline_d1(stmts, timeout=12):
             url, data=json.dumps(body).encode(),
             headers={"Authorization": f"Bearer {token}",
                      "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            out = json.load(resp)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out = json.load(resp)
+        except urllib.error.HTTPError as he:
+            # El motivo real (ej. "tope diario agotado") viene en el cuerpo.
+            try:
+                cuerpo = he.read().decode("utf-8", "replace")[:400]
+            except Exception:
+                cuerpo = ""
+            if _note_blocked(cuerpo):
+                print(f"   🚧 D1 no responde por tope/bloqueo → respaldo local por "
+                      f"{_BLOCK_COOLDOWN // 60} min ({cuerpo[:120]})")
+            raise RuntimeError(f"HTTP Error {he.code}: {cuerpo[:200] or he.reason}") from None
         if not out.get("success"):
             msg = str(out.get("errors"))[:300]
             _note_blocked(msg)
             raise RuntimeError(msg)
         _anotar_uso(body.get("sql", ""), out.get("result", []))
+        if (not _USO_ENVIADO["activo"]
+                and time.time() - _USO_ENVIADO["ts"] > USO_FLUSH_SEG):
+            flush_uso()
         return out.get("result", [])
 
     def _conv(block):
@@ -397,6 +478,8 @@ def mirror_to_sqlite(conn, tables=HOT_TABLES, force: bool = False):
         return False
     for t, r in zip(tables, res):
         rows = _rows_to_dicts(r)
+        if t in _FOTO_TABLAS and rows:
+            _guardar_foto(conn, t, rows)
         try:
             cur = conn.execute(f"SELECT * FROM {t} LIMIT 0")
             local_cols = [d[0] for d in cur.description]
@@ -484,6 +567,7 @@ def push_tables_from_sqlite(conn, tables=None) -> bool:
     try:
         ensure_schema()
         stmts = []
+        pendientes_foto = []
         for t in tables:
             try:
                 cur = conn.execute(f"SELECT * FROM {t}")
@@ -525,6 +609,37 @@ def push_tables_from_sqlite(conn, tables=None) -> bool:
 
 _LAST_UPSERT_SIG = {}
 
+# FOTO DEL ESPEJO (30/nov/2026): el upsert del final del scan releía ENTERAS
+# client_reviews y pending_drive_folders (~410 filas) para comparar, cuando el
+# espejo del inicio ya las había leído: ~800 lecturas tiradas por corrida.
+# Ahora el espejo guarda una foto (clave → fila) y el upsert compara contra
+# ella. Además es más correcto: si el portal cambió una fila mientras el scan
+# corría, la copia local NO cambió respecto de la foto → no se pisa el cambio
+# del portal (con la relectura, la fila vieja local "difería" y lo pisaba).
+_FOTO_TABLAS = ("client_reviews", "pending_drive_folders")
+_FOTO = {}
+
+
+def _pk_local(conn, t, cols):
+    try:
+        pk = [r[1] for r in conn.execute(f"PRAGMA table_info({t})").fetchall() if r[5]]
+    except Exception:
+        pk = []
+    return pk or [cols[0]]
+
+
+def _norm_fila(d):
+    # Comparar como texto: la base devuelve algunos números como cadenas.
+    return {k: (None if v is None else str(v)) for k, v in d.items()}
+
+
+def _guardar_foto(conn, t, rows):
+    try:
+        pk = _pk_local(conn, t, list(rows[0].keys()))
+        _FOTO[t] = {tuple(str(r.get(c)) for c in pk): _norm_fila(r) for r in rows}
+    except Exception:
+        _FOTO.pop(t, None)
+
 
 def upsert_tables_from_sqlite(conn, tables) -> bool:
     """Sube a la base SOLO las filas que cambiaron respecto de lo que ya está.
@@ -544,6 +659,7 @@ def upsert_tables_from_sqlite(conn, tables) -> bool:
     try:
         ensure_schema()
         stmts = []
+        pendientes_foto = []
         for t in tables:
             try:
                 cur = conn.execute(f"SELECT * FROM {t}")
@@ -554,25 +670,25 @@ def upsert_tables_from_sqlite(conn, tables) -> bool:
             if not rows:
                 continue
             # Clave primaria de la tabla (para comparar fila contra fila)
-            try:
-                pk = [r[1] for r in conn.execute(f"PRAGMA table_info({t})").fetchall() if r[5]]
-            except Exception:
-                pk = []
-            if not pk:
-                pk = [cols[0]]
+            pk = _pk_local(conn, t, cols)
 
             def clave(d):
                 return tuple(str(d.get(c)) for c in pk)
 
-            def norm(d):
-                # Comparar como texto: la base devuelve algunos números como
-                # cadenas y si no se normaliza "cambia" todo en cada ciclo.
-                return {k: (None if v is None else str(v)) for k, v in d.items()}
+            norm = _norm_fila
 
-            try:
-                remotas = {clave(r): norm(r) for r in query(f"SELECT * FROM {t}")}
-            except Exception:
-                remotas = {}
+            remotas = _FOTO.get(t)
+            if remotas is None:
+                try:
+                    remotas = {clave(r): norm(r) for r in query(f"SELECT * FROM {t}")}
+                except Exception as e:
+                    # ANTES: si no se podía leer, se asumía la base VACÍA y se
+                    # subían TODAS las filas locales (316 de 316 en el corte del
+                    # 30/nov) → con escrituras andando y lecturas no, eso pisaba
+                    # con datos viejos lo que el portal había cambiado. Ahora: si
+                    # no sé qué hay, no subo nada; el próximo scan lo hace.
+                    print(f"   ⚠️ {t}: no pude leer la base ({str(e)[:60]}) → no subo nada esta vez")
+                    continue
 
             cambiadas = []
             for r in rows:
@@ -586,9 +702,14 @@ def upsert_tables_from_sqlite(conn, tables) -> bool:
             for r in cambiadas:
                 stmts.append((f"INSERT OR REPLACE INTO {t} ({collist}) VALUES ({ph})",
                               [r[c] for c in cols]))
+                pendientes_foto.append((t, clave(r), norm(r)))
             print(f"   ↑ {t}: {len(cambiadas)} fila(s) con cambios de {len(rows)}")
         if stmts:
             _pipeline(stmts, timeout=40)
+            # Lo subido ya es lo remoto: actualizar la foto (por si hay otro upsert)
+            for t, k, v in pendientes_foto:
+                if t in _FOTO:
+                    _FOTO[t][k] = v
         return True
     except Exception as e:
         print(f"   ⚠️ upsert_tables_from_sqlite: {str(e)[:90]}")

@@ -232,10 +232,11 @@ def _mantenimiento_mails():
     # El aviso de fallidos no necesita correr cada 2 min: cada ~10.
     if int(_t.time() // 120) % 5 == 0:
         try:
-            from notifier import alertar_mails_fallidos
+            from notifier import alertar_mails_fallidos, alertar_consumo_d1
             n = alertar_mails_fallidos()
             if n:
                 print(f"⚠️ {n} mail(s) fallidos avisados al admin.")
+            alertar_consumo_d1()
         except Exception as e:
             print(f"mantenimiento (alerta): {e}")
 
@@ -671,10 +672,11 @@ def run(notify: bool = False):
         # Mails que fallaron todos sus intentos → 1 aviso al admin (nunca más
         # pérdidas silenciosas).
         try:
-            from notifier import alertar_mails_fallidos
+            from notifier import alertar_mails_fallidos, alertar_consumo_d1
             nfal = alertar_mails_fallidos()
             if nfal:
                 print(f"⚠️ {nfal} mail(s) fallidos avisados al admin.")
+            alertar_consumo_d1()
         except Exception as _e:
             print(f"alertar_mails_fallidos: {_e}")
 

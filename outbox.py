@@ -48,6 +48,29 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS outbox (
 )"""
 INDICE = "CREATE INDEX IF NOT EXISTS idx_outbox_estado ON outbox(estado, actualizado)"
 
+# PLAN B DE LA CONFIRMACIÓN (30/nov/2026). En el corte de D1 (tope diario
+# agotado, 17 a 21 h) los mails SALÍAN pero la confirmación no se podía
+# escribir: el upsert necesita leer la fila y las lecturas estaban cortadas.
+# Las filas quedaban 'enviando', y al volver la base el aviso de fallidos le
+# dijo al admin "5 mails no salieron" cuando sí habían salido (y una fila así,
+# retomada, se podría haber mandado dos veces). Un INSERT simple en una tabla
+# de solo-agregar SÍ entra en ese estado (no lee nada), y si ni eso entra queda
+# una copia en el tracker.db local (git). Al volver la base se asientan solas.
+# OJO: sin AUTOINCREMENT ni índices a propósito. Medido en D1: así el INSERT
+# lee 0 filas (con AUTOINCREMENT leía ~5), y con el tope agotado lo que lee
+# algo se rechaza. Las filas se BORRAN al asentarse: la tabla vive vacía.
+CONF_SCHEMA = """CREATE TABLE IF NOT EXISTS outbox_confirmaciones (
+    id           INTEGER PRIMARY KEY,
+    evento       TEXT NOT NULL,
+    msg_id       TEXT,
+    tipo         TEXT,
+    destinatario TEXT,
+    asunto       TEXT,
+    ts           INTEGER
+)"""
+_LOCAL_SCHEMA = ("CREATE TABLE IF NOT EXISTS outbox_pendiente (evento TEXT, msg_id TEXT, "
+                 "tipo TEXT, destinatario TEXT, asunto TEXT, ts INTEGER)")
+
 _LISTA = False
 
 
@@ -67,8 +90,73 @@ def _asegurar():
     global _LISTA
     if _LISTA:
         return
-    _ts()._pipeline([(SCHEMA, None), (INDICE, None)])
+    _ts()._pipeline([(SCHEMA, None), (INDICE, None), (CONF_SCHEMA, None)])
     _LISTA = True
+    # Lo primero de cada proceso: asentar envíos que quedaron sin confirmar en
+    # un corte, ANTES de que alguien pregunte "¿esto ya salió?".
+    reasentar_pendientes()
+
+
+_UPSERT_ENVIADO = (
+    "INSERT INTO outbox (evento, tipo, destinatario, asunto, estado, intentos, "
+    "msg_id, creado, actualizado) VALUES (?, ?, ?, ?, 'enviado', 1, ?, ?, ?) "
+    "ON CONFLICT(evento) DO UPDATE SET estado='enviado', msg_id=excluded.msg_id, "
+    "lock_hasta=NULL, error=NULL, actualizado=excluded.actualizado")
+
+
+def _en_gha() -> bool:
+    import os
+    return bool(os.environ.get("GITHUB_ACTIONS"))
+
+
+def reasentar_pendientes() -> int:
+    """Asienta en la bandeja los envíos anotados por el plan B (tabla de
+    solo-agregar en la base, o copia local en git). Barato si no hay nada:
+    una consulta a una tabla vacía (0 lecturas)."""
+    hechos = 0
+    try:
+        filas = _ts().query(
+            "SELECT id, evento, msg_id, tipo, destinatario, asunto, ts FROM outbox_confirmaciones "
+            "ORDER BY id LIMIT 200")
+    except Exception:
+        filas = []
+    for f in filas:
+        ts = int(f.get("ts") or time.time())
+        try:
+            _ts().execute_many([
+                (_UPSERT_ENVIADO, (f["evento"], f.get("tipo") or "", f.get("destinatario") or "",
+                                   (f.get("asunto") or "")[:300], f.get("msg_id"), ts, ts)),
+                ("DELETE FROM outbox_confirmaciones WHERE id=?", (f["id"],)),
+            ])
+            hechos += 1
+        except Exception:
+            break       # la base sigue sin responder: queda para el próximo
+    if _en_gha():
+        try:
+            import tracker
+            conn = tracker.get_conn()
+            try:
+                conn.execute(_LOCAL_SCHEMA)
+                locales = conn.execute(
+                    "SELECT rowid, evento, msg_id, tipo, destinatario, asunto, ts FROM outbox_pendiente"
+                ).fetchall()
+                for rid, ev, mid, tipo, dest, asunto, ts in locales:
+                    ts = int(ts or time.time())
+                    try:
+                        _ts().execute(_UPSERT_ENVIADO, (ev, tipo or "", dest or "",
+                                                        (asunto or "")[:300], mid, ts, ts))
+                    except Exception:
+                        break
+                    conn.execute("DELETE FROM outbox_pendiente WHERE rowid=?", (rid,))
+                    hechos += 1
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    if hechos:
+        print(f"   ✅ {hechos} envío(s) que no se habían podido asentar (corte de la base) quedaron asentados")
+    return hechos
 
 
 def reservar(evento, tipo, destinatario, asunto, ventana_min=None) -> str:
@@ -132,16 +220,43 @@ def confirmar(evento, msg_id, tipo="", destinatario="", asunto=""):
     ultimo = None
     for intento in range(4):
         try:
-            _ts().execute(
-                "INSERT INTO outbox (evento, tipo, destinatario, asunto, estado, intentos, "
-                "msg_id, creado, actualizado) VALUES (?, ?, ?, ?, 'enviado', 1, ?, ?, ?) "
-                "ON CONFLICT(evento) DO UPDATE SET estado='enviado', msg_id=excluded.msg_id, "
-                "lock_hasta=NULL, error=NULL, actualizado=excluded.actualizado",
-                (evento, tipo, destinatario, (asunto or "")[:300], msg_id, ahora, ahora))
+            _ts().execute(_UPSERT_ENVIADO,
+                          (evento, tipo, destinatario, (asunto or "")[:300], msg_id, ahora, ahora))
             return True
         except Exception as e:
             ultimo = e
+            try:
+                if _ts().is_blocked():      # tope/bloqueo: reintentar no sirve
+                    break
+            except Exception:
+                pass
             time.sleep(1.5 * (intento + 1))
+    # Plan B: tabla de solo-agregar (entra aunque las lecturas estén cortadas).
+    try:
+        _ts().execute(
+            "INSERT INTO outbox_confirmaciones (evento, msg_id, tipo, destinatario, asunto, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (evento, msg_id, tipo, destinatario, (asunto or "")[:300], ahora))
+        print(f"   ↳ envío de {evento[:50]} anotado aparte: se asienta solo cuando la base vuelva")
+        return True
+    except Exception:
+        pass
+    # Plan C: copia local (viaja con el tracker.db a git).
+    if _en_gha():
+        try:
+            import tracker
+            conn = tracker.get_conn()
+            try:
+                conn.execute(_LOCAL_SCHEMA)
+                conn.execute("INSERT INTO outbox_pendiente VALUES (?, ?, ?, ?, ?, ?)",
+                             (evento, msg_id, tipo, destinatario, (asunto or "")[:300], ahora))
+                conn.commit()
+            finally:
+                conn.close()
+            print(f"   ↳ envío de {evento[:50]} anotado en la copia local (git)")
+            return True
+        except Exception:
+            pass
     print(f"   ⚠️ no pude asentar el envío de {evento[:60]}: {str(ultimo)[:80]}")
     return False
 
@@ -180,13 +295,24 @@ def abandonados_sin_avisar(desde_seg=7 * 86400, quieto_seg=1800):
     try:
         _asegurar()
         return _ts().query(
-            "SELECT evento, tipo, destinatario, asunto, estado, intentos, error, actualizado FROM outbox "
+            "SELECT evento, tipo, destinatario, asunto, estado, intentos, error, creado, actualizado FROM outbox "
             "WHERE actualizado>=? AND COALESCE(error,'') NOT LIKE '%[avisado]%' AND ("
             "  (estado='fallido' AND (intentos>=? OR actualizado<?)) OR "
             "  (estado='enviando' AND COALESCE(lock_hasta,0)<?))",
             (ahora - desde_seg, MAX_INTENTOS, ahora - quieto_seg, ahora - quieto_seg))
     except Exception:
         return []
+
+
+def asentar_como_enviado(evento, msg_id=None):
+    """Para filas 'enviando' que en realidad salieron (probado por otro
+    registro): pasan a 'enviado' sin tocar asunto/destinatario."""
+    try:
+        _ts().execute("UPDATE outbox SET estado='enviado', lock_hasta=NULL, error=NULL, "
+                      "msg_id=COALESCE(?, msg_id) WHERE evento=?", (msg_id, evento))
+        return True
+    except Exception:
+        return False
 
 
 def marcar_avisado(evento):

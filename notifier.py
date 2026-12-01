@@ -7,6 +7,7 @@ Uso:
 """
 
 import argparse
+import time
 from collections import defaultdict
 from datetime import datetime
 from typing import Optional
@@ -384,6 +385,50 @@ def _motivo_fallido(f) -> str:
     return f"falló {n} vez/veces · {err}" if err else f"falló {n} vez/veces"
 
 
+def alertar_consumo_d1() -> int:
+    """Aviso temprano del cupo diario de Cloudflare D1 (30/nov/2026).
+
+    El 30/nov se agotó el tope gratis a las 17 h y hasta el reinicio de las
+    21 h el portal de clientes no anduvo y los mails quedaron sin asentar. Nos
+    enteramos por el mail de Cloudflare cuando ya era tarde. Ahora el sistema
+    suma lo que gasta (tasks_store.flush_uso) y avisa al 60% y al 85% del tope,
+    una sola vez por nivel y por día. Con el plan pago de Workers el tope pasa
+    a ser mensual: subir D1_TOPE_LECTURAS_DIA para que no avise de más.
+    """
+    import os
+    try:
+        import tasks_store as _tsx
+        tope = int(os.environ.get("D1_TOPE_LECTURAS_DIA", "5000000") or 5000000)
+        fila = _tsx.uso_hoy()
+        if not fila or tope <= 0:
+            return 0
+        leidas = int(fila.get("leidas") or 0)
+        nivel_ya = int(fila.get("avisado") or 0)
+        nivel = 2 if leidas >= tope * 0.85 else 1 if leidas >= tope * 0.60 else 0
+        if nivel <= nivel_ya:
+            return 0
+        r = _tsx.execute("UPDATE uso_d1 SET avisado=? WHERE dia=? AND avisado<?",
+                         (nivel, fila.get("dia"), nivel))
+        if not r.get("affected"):
+            return 0        # otro proceso ya avisó
+        pct = int(100 * leidas / tope)
+        hora_reinicio = "21:00"
+        cuerpo = (f"La base de datos (Cloudflare D1) ya usó el {pct}% de su cupo gratis de hoy: "
+                  f"{leidas:,} de {tope:,} filas leídas por el sistema (sin contar el portal de clientes).\n\n"
+                  f"Si llega al 100%, hasta las {hora_reinicio} (hora Argentina) el portal de clientes "
+                  f"deja de andar y los mails salen por el respaldo.\n\n"
+                  f"Se arregla para siempre con el plan Workers Paid de Cloudflare (US$5/mes, sin tope diario).\n\n"
+                  f"— Asistente Revolv")
+        send_mail(to=TEST_EMAIL, subject=f"⚠️ Cloudflare: {pct}% del cupo de hoy usado",
+                  body_text=cuerpo, kind="alerta-consumo",
+                  evento=f"alerta-consumo|{fila.get('dia')}|{nivel}")
+        print(f"   ⚠️ aviso de consumo D1 enviado ({pct}%)")
+        return 1
+    except Exception as e:
+        print(f"   ⚠️ alertar_consumo_d1: {str(e)[:90]}")
+        return 0
+
+
 def alertar_mails_fallidos() -> int:
     """Red de seguridad de la bandeja de salida (27/nov/2026).
 
@@ -401,6 +446,29 @@ def alertar_mails_fallidos() -> int:
         return 0
     if not filas:
         return 0
+    # ANTES DE AVISAR (30/nov/2026): una fila 'enviando' puede ser un mail que SÍ
+    # salió pero cuya confirmación no se pudo escribir (base cortada). El 30/nov
+    # eso generó un "5 mails no salieron" falso. Si el registro del envío (git)
+    # tiene ese mismo evento salido después de reservarlo, se asienta y no se avisa.
+    reales = []
+    for f in filas:
+        ev = f.get("evento") or ""
+        if f.get("estado") == "enviando" and ev:
+            try:
+                from tracker import check_recent_mail_by_key
+                desde = int(f.get("creado") or f.get("actualizado") or 0)
+                minutos = max(10, int((time.time() - desde) / 60) + 10)
+                ya = check_recent_mail_by_key(ev, minutes=minutos)
+            except Exception:
+                ya = None
+            if ya:
+                outbox.asentar_como_enviado(ev, ya if ya not in ("(no-id)", "outbox") else None)
+                print(f"   ✅ {ev[:60]}: había salido (registro de envío) → asentado, sin aviso")
+                continue
+        reales.append(f)
+    filas = reales
+    if not filas:
+        return 0
     lineas = []
     for f in filas:
         cuando = ""
@@ -412,11 +480,13 @@ def alertar_mails_fallidos() -> int:
         lineas.append(f"• {f.get('asunto') or '(sin asunto)'}\n"
                       f"   para: {f.get('destinatario') or '?'} · tipo: {f.get('tipo') or '?'} · {cuando}\n"
                       f"   {f['_motivo']}")
-    cuerpo = ("Estos mails no salieron (o quedaron a medias). No se reintentan solos:\n\n"
+    cuerpo = ("Estos mails no salieron: Gmail dio error o el envío se cortó antes de mandarlos "
+              "(no hay registro de que hayan salido). No se reintentan solos:\n\n"
               + "\n\n".join(lineas)
               + "\n\nRevisá la dirección del destinatario o avisale a mano.\n\n— Asistente Revolv")
     html = ("<div style='font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:14px;color:#111'>"
-            "<p><b>⚠️ Estos mails no salieron (o quedaron a medias).</b> No se reintentan solos.</p><ul>"
+            "<p><b>⚠️ Estos mails no salieron</b> (Gmail dio error o el envío se cortó antes; "
+            "no hay registro de que hayan salido). No se reintentan solos.</p><ul>"
             + "".join(
                 f"<li style='margin-bottom:10px'><b>{(f.get('asunto') or '(sin asunto)')}</b><br>"
                 f"<span style='color:#555'>para {f.get('destinatario') or '?'} · {f.get('tipo') or '?'}</span><br>"

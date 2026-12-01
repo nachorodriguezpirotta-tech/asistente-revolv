@@ -124,6 +124,22 @@ def _dispatch_workflow(force_winview=False):
         if hour == 18 and minute in (0, 1):
             ok4, msg4 = _dispatch_one("reminders.yml")
             msg = f"{msg} + {msg4}"
+        # RESÚMENES A HORARIO (30/nov/2026): el "resumen de las 8" llegaba entre
+        # las 15:30 y las 21 h — el cron de GHA se atrasaba 8 a 13 horas todos
+        # los días. Se disparan desde acá, puntuales. El cron de GHA queda de
+        # respaldo: la bandeja de salida (evento = fecha/semana/mes) impide que
+        # salgan dos veces.
+        dia_sem = now.weekday()
+        if hour == 11 and minute in (0, 1):            # 08:00 ART
+            ok5, msg5 = _dispatch_one("daily-summary.yml")
+            msg = f"{msg} + {msg5}"
+        if hour == 12 and minute in (0, 1):            # 09:00 ART
+            if dia_sem == 0:                           # lunes
+                ok6, msg6 = _dispatch_one("weekly-summary.yml")
+                msg = f"{msg} + {msg6}"
+            if now.day == 1:                           # día 1 del mes
+                ok7, msg7 = _dispatch_one("monthly-summary.yml")
+                msg = f"{msg} + {msg7}"
     except Exception:
         pass
     return ok, msg
